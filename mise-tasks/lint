@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+#MISE description="Update checksums, inspect upstream, build, namcap and regenerate .SRCINFO for a package"
+#MISE raw=true
+#USAGE arg "<package>" help="Package directory under packages/"
+set -euo pipefail
+
+pkg="${usage_package:-${1:?usage: mise run lint <package>}}"
+root="${MISE_PROJECT_ROOT:-$(pwd)}"
+rel="packages/${pkg}"
+dir="${root}/${rel}"
+[[ -f "${dir}/PKGBUILD" ]] || { echo "no PKGBUILD in ${rel}" >&2; exit 1; }
+cd "${dir}"
+
+tmp="$(mktemp -d --tmpdir "lint-${pkg}.XXXXXX")"
+trap 'rm -rf "${tmp}"' EXIT
+
+bold=$'\e[1m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m' cyan=$'\e[36m' reset=$'\e[0m'
+
+# Side-by-side colored diff of every file changed since HEAD (including untracked, not ignored).
+changes() {
+  local cols files f old
+  cols="$(tput cols 2>/dev/null || echo 160)"
+  files="$({ git diff --name-only HEAD -- .; git ls-files --others --exclude-standard -- .; } | sort -u)"
+  if [[ -z "${files}" ]]; then
+    echo "No changes since $(git log -1 --format='%h %s')"
+    return
+  fi
+  echo "Changes since $(git log -1 --format='%h %s')"
+  while IFS= read -r f; do
+    printf '\n%s%s── %s %s%s\n' "${bold}" "${cyan}" "${f}" "$(printf '─%.0s' $(seq 1 $((cols - ${#f} - 4))))" "${reset}"
+    old="${tmp}/old"
+    git show "HEAD:./${f}" >"${old}" 2>/dev/null || : >"${old}"
+    if command -v delta >/dev/null; then
+      git diff --no-index --no-color -- "${old}" "${f}" 2>/dev/null \
+        | delta --side-by-side --paging=never --width="${cols}" || true
+    else
+      diff --side-by-side --width="${cols}" --tabsize=4 --expand-tabs -- "${old}" "${f}" 2>/dev/null \
+        | awk -v w="${cols}" -v r="${red}" -v g="${green}" -v y="${yellow}" -v z="${reset}" '
+            { m = substr($0, int(w/2), 3) }
+            m ~ /\|/ { print y $0 z; next }
+            m ~ /</  { print r $0 z; next }
+            m ~ />/  { print g $0 z; next }
+            { print }' || true
+    fi
+  done <<<"${files}"
+}
+
+# step <number> <title> <function>: run live (tee'd), page output + diff in less, then ask to continue.
+step() {
+  local n="$1" title="$2" fn="$3" log="${tmp}/step$1.log" rc=0 answer
+  printf '\n%s=== Step %s: %s ===%s\n' "${bold}" "${n}" "${title}" "${reset}"
+  "${fn}" 2>&1 | tee "${log}" || rc=$?
+  {
+    printf '%s=== Step %s: %s ===%s\n\n' "${bold}" "${n}" "${title}" "${reset}"
+    cat "${log}"
+    if ((rc == 0)); then
+      printf '\n%s✔ exit 0%s\n\n' "${green}" "${reset}"
+    else
+      printf '\n%s✘ exit %s%s\n\n' "${red}" "${rc}" "${reset}"
+    fi
+    changes
+  } | less -R +g
+  read -rp "Step ${n} (${title}) $( ((rc == 0)) && echo ok || echo "FAILED (exit ${rc})"). Accept and continue? [y/N] " answer </dev/tty
+  if [[ "${answer}" != [yY]* ]]; then
+    echo "Stopped after step ${n}; changes left in place (git -C ${rel} checkout -- . to discard)."
+    exit 1
+  fi
+}
+
+deb_file() { (source ./PKGBUILD && printf '%s\n' "${source[0]%%::*}"); }
+
+step1() { updpkgsums; }
+
+step2() {
+  local deb data
+  deb="$(deb_file)"
+  [[ -f "${deb}" ]] || { echo "${deb} not found (did step 1 download it?)"; return 1; }
+  if [[ "${deb}" != *.deb ]]; then
+    echo "${bold}Source archive contents (to depth 4):${reset}"
+    bsdtar -tf "${deb}" | awk -F/ 'NF <= 5' | sed 's/^/  /'
+    return
+  fi
+  echo "${bold}Upstream control:${reset}"
+  bsdtar -xOf "${deb}" 'control.tar.*' | bsdtar -xOf - ./control
+  echo
+  echo "${bold}PKGBUILD depends / optdepends:${reset}"
+  (source ./PKGBUILD && printf '  %s\n' "${depends[@]}" && printf '  opt: %s\n' "${optdepends[@]}")
+  echo
+  echo "${bold}data.tar contents (to depth 4):${reset}"
+  data="$(bsdtar -xOf "${deb}" 'data.tar.*' | bsdtar -tf -)"
+  awk -F/ 'NF <= 5' <<<"${data}" | sed 's/^/  /'
+}
+
+step3() {
+  if command -v pkgctl >/dev/null; then
+    pkgctl build
+  else
+    makepkg --cleanbuild --clean --force
+  fi
+}
+
+step4() {
+  local rc=0 f
+  echo "${bold}\$ namcap PKGBUILD${reset}"
+  namcap PKGBUILD || rc=$?
+  while IFS= read -r f; do
+    [[ -f "${f}" ]] || f="./$(basename "${f}")"
+    echo
+    echo "${bold}\$ namcap $(basename "${f}")${reset}"
+    namcap "${f}" || rc=$?
+  done < <(makepkg --packagelist)
+  return "${rc}"
+}
+
+step5() {
+  makepkg --printsrcinfo >.SRCINFO
+  echo ".SRCINFO regenerated"
+}
+
+step 1 "updpkgsums" step1
+step 2 "inspect upstream .deb" step2
+step 3 "build" step3
+step 4 "namcap" step4
+step 5 "regenerate .SRCINFO" step5
+echo "${green}All steps accepted for ${pkg}.${reset}"
+
+# Manual follow-up: needs sudo and a display, so print instructions instead of running it.
+pkgfiles="$(makepkg --packagelist | while IFS= read -r f; do [[ -f "${f}" ]] || f="${dir}/$(basename "${f}")"; printf '%s ' "$(realpath --relative-to="${root}" "${f}")"; done)"
+bins="$(for f in ${pkgfiles}; do bsdtar -tf "${root}/${f}" | grep -E '^usr/bin/.' ; done | sed 's|^usr/bin/||' | sort -u)"
+cat <<EOM
+
+${bold}Step 6 (manual): install and smoke-test${reset} (from the repository root)
+  sudo pacman -U ${pkgfiles}
+$(for b in ${bins}; do
+  printf '  %s                                   # launches; check the version (e.g. About dialog)\n' "${b}"
+  printf '  ldd "$(readlink -f /usr/bin/%s)" | grep "not found"   # should print nothing\n' "${b}"
+done)
+  Then: git -C ${rel} diff   # should show only pkgver, sha256sums, .SRCINFO
+EOM

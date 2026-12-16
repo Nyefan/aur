@@ -1,6 +1,10 @@
 **/*
 
 !.gitignore
+!mise.toml
 
 !packages/
 !packages/**/*
+
+!mise-tasks/
+!mise-tasks/*
