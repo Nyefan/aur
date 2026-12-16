@@ -20,12 +20,12 @@ bold=$'\e[1m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m' cyan=$'\e[36m' rese
 changes() {
   local cols files f old
   cols="$(tput cols 2>/dev/null || echo 160)"
-  files="$({ git diff --name-only HEAD -- .; git ls-files --others --exclude-standard -- .; } | sort -u)"
+  files="$({ git diff --relative --name-only HEAD -- .; git ls-files --others --exclude-standard -- .; } | sort -u)"
   if [[ -z "${files}" ]]; then
-    echo "No changes since $(git log -1 --format='%h %s')"
+    echo "No changes since $(git log -1 --format='%h %s' -- .)"
     return
   fi
-  echo "Changes since $(git log -1 --format='%h %s')"
+  echo "Changes since $(git log -1 --format='%h %s' -- .)"
   while IFS= read -r f; do
     printf '\n%s%s── %s %s%s\n' "${bold}" "${cyan}" "${f}" "$(printf '─%.0s' $(seq 1 $((cols - ${#f} - 4))))" "${reset}"
     old="${tmp}/old"
